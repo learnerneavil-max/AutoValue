@@ -1,0 +1,199 @@
+openapi: 3.0.3
+info:
+  title: AutoValue API
+  version: 1.0.0
+  description: |
+    Contract shared by the mock server (Module 1) and the Catalyst-backed API (Modules 3-5).
+    Build the frontend against this file; swapping mock for real must not change the UI.
+    Conventions: JSON, camelCase, USD whole dollars, mileage in miles.
+    Auth: protected routes need `Authorization: Bearer <token>` where the token comes from the Catalyst
+    web SDK `zcAuth.generateAuthToken('functions')`. Public routes need no header.
+    Errors: HTTP 4xx/5xx with body `{ "error": { "code": "string", "message": "string" } }`.
+servers:
+  - url: https://<your-appsail-service>-<your-id>.development.catalystappsail.in   # replace with your own AppSail URL
+paths:
+  /api/health:
+    get: { summary: Liveness, responses: { '200': { description: "{ ok: true, provider: mock|quickml }" } } }
+  /api/config:
+    get:
+      summary: App constants the UI needs (deal bands, limits)
+      responses: { '200': { content: { application/json: { schema: { $ref: '#/components/schemas/Config' } } } } }
+  /api/me:
+    get:
+      summary: The signed-in user
+      security: [{ bearer: [] }]
+      responses:
+        '200': { content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        '401': { description: not signed in }
+  /api/catalog/brands:
+    get:
+      summary: Supported brands
+      responses: { '200': { description: "[{ brand, label, modelCount }]" } }
+  /api/catalog/models:
+    get:
+      summary: Models (trims) of a brand, optionally limited to those sold in a model year
+      parameters:
+        - { name: brand, in: query, required: true, schema: { type: string } }
+        - { name: year, in: query, schema: { type: integer } }
+      responses:
+        '200':
+          description: "[{ model, years: [int], specs: { drivetrain, fuelType, transmission, engine } }]"
+  /api/valuations:
+    post:
+      summary: Estimated market value for a car (ML inference). Never decides a deal label.
+      security: [{ bearer: [] }]
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/ValuationRequest' } } } }
+      responses:
+        '200': { content: { application/json: { schema: { $ref: '#/components/schemas/Valuation' } } } }
+        '422': { description: unsupported brand/model/year }
+        '502': { description: valuation provider unavailable }
+  /api/listings:
+    get:
+      summary: Browse active listings (public)
+      parameters:
+        - { name: brand, in: query, schema: { type: string } }
+        - { name: model, in: query, schema: { type: string } }
+        - { name: yearMin, in: query, schema: { type: integer } }
+        - { name: yearMax, in: query, schema: { type: integer } }
+        - { name: priceMin, in: query, schema: { type: integer } }
+        - { name: priceMax, in: query, schema: { type: integer } }
+        - { name: maxMileage, in: query, schema: { type: integer } }
+        - { name: deal, in: query, description: "comma list of great,good,fair,above,over", schema: { type: string } }
+        - { name: sort, in: query, schema: { type: string, enum: [newest, priceAsc, priceDesc, dealBest, mileageAsc] } }
+        - { name: limit, in: query, schema: { type: integer, default: 24, maximum: 60 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        '200': { description: "{ items: [Listing], total: int }" }
+    post:
+      summary: Publish a listing. The server re-runs the valuation; it never trusts a client-sent estimate.
+      security: [{ bearer: [] }]
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/ListingInput' } } } }
+      responses:
+        '201': { content: { application/json: { schema: { $ref: '#/components/schemas/Listing' } } } }
+        '422': { description: validation error }
+  /api/listings/{id}:
+    parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+    get:
+      summary: One listing (public)
+      responses: { '200': { content: { application/json: { schema: { $ref: '#/components/schemas/Listing' } } } }, '404': { description: not found } }
+    patch:
+      summary: Owner updates askingPrice / description / status
+      security: [{ bearer: [] }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { askingPrice: { type: integer }, description: { type: string }, status: { type: string, enum: [active, unpublished, sold] } } } } } }
+      responses: { '200': { content: { application/json: { schema: { $ref: '#/components/schemas/Listing' } } } }, '403': { description: not the owner } }
+    delete:
+      summary: Owner deletes a listing
+      security: [{ bearer: [] }]
+      responses: { '204': { description: deleted }, '403': { description: not the owner } }
+  /api/me/listings:
+    get:
+      summary: The signed-in user's listings, any status
+      security: [{ bearer: [] }]
+      responses: { '200': { description: "{ items: [Listing] }" } }
+  /api/photos:
+    post:
+      summary: Upload one photo (the browser resizes it first). The API checks it is really a JPEG/PNG/WebP and stores it in object storage.
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        description: "the raw image bytes as the request body (not JSON, not multipart); max 4 MB"
+        content:
+          image/jpeg: { schema: { type: string, format: binary } }
+          image/png: { schema: { type: string, format: binary } }
+          image/webp: { schema: { type: string, format: binary } }
+      responses:
+        '201': { description: "{ key, publicUrl } - send key in ListingInput.photoKeys" }
+        '413': { description: file too large }
+        '422': { description: not a supported image }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  schemas:
+    Config:
+      type: object
+      properties:
+        currency: { type: string, example: USD }
+        provider: { type: string, enum: [mock, quickml] }
+        maxPhotos: { type: integer, example: 5 }
+        yearMin: { type: integer, example: 2012 }
+        yearMax: { type: integer, example: 2023 }
+        rangePercent: { type: number, example: 0.15, description: "valuation range is estimate x (1 +/- rangePercent)" }
+        dealBands:
+          type: array
+          description: "ordered best deal first; diffPercent = (estimate - asking) / estimate * 100 (positive = asking BELOW estimate)"
+          items: { type: object, properties: { label: { type: string }, title: { type: string }, minDiffPercent: { type: number, nullable: true } } }
+    User:
+      type: object
+      properties:
+        id: { type: string, description: "Catalyst user_id; equals Listing.sellerId for the user's own listings" }
+        email: { type: string }
+        name: { type: string, description: "first name + last initial" }
+    ValuationRequest:
+      type: object
+      required: [brand, model, year, mileage]
+      properties:
+        brand: { type: string, example: Toyota }
+        model: { type: string, example: Camry Le }
+        year: { type: integer }
+        mileage: { type: integer }
+        accidentHistory: { type: string, enum: [none, reported, unknown], default: unknown }
+        oneOwner: { type: string, enum: [yes, no, unknown], default: unknown }
+        personalUseOnly: { type: string, enum: [yes, no, unknown], default: unknown }
+        exteriorColor: { type: string }
+        interiorColor: { type: string }
+    Valuation:
+      type: object
+      properties:
+        predictedPrice: { type: integer }
+        rangeLow: { type: integer }
+        rangeHigh: { type: integer }
+        currency: { type: string }
+        provider: { type: string }
+        specs: { type: object, description: "what the server filled in for this model", properties: { drivetrain: { type: string }, fuelType: { type: string }, transmission: { type: string }, engine: { type: string } } }
+    ListingInput:
+      allOf:
+        - $ref: '#/components/schemas/ValuationRequest'
+        - type: object
+          required: [askingPrice]
+          properties:
+            askingPrice: { type: integer, minimum: 500 }
+            description: { type: string, maxLength: 2000 }
+            photoKeys: { type: array, maxItems: 5, items: { type: string } }
+    Deal:
+      type: object
+      description: "Deterministic business logic - NOT machine learning. Present only when the listing has an estimate."
+      properties:
+        label: { type: string, enum: [great, good, fair, above, over] }
+        title: { type: string, example: Good deal }
+        diffPercent: { type: number, example: 12.4 }
+    Listing:
+      type: object
+      properties:
+        id: { type: string }
+        sellerId: { type: string }
+        sellerName: { type: string }
+        status: { type: string, enum: [active, unpublished, sold] }
+        brand: { type: string }
+        brandLabel: { type: string }
+        model: { type: string }
+        year: { type: integer }
+        mileage: { type: integer }
+        drivetrain: { type: string }
+        fuelType: { type: string }
+        transmission: { type: string }
+        engine: { type: string }
+        accidentHistory: { type: string }
+        oneOwner: { type: string }
+        personalUseOnly: { type: string }
+        exteriorColor: { type: string, nullable: true }
+        interiorColor: { type: string, nullable: true }
+        description: { type: string }
+        askingPrice: { type: integer }
+        predictedPrice: { type: integer, nullable: true }
+        rangeLow: { type: integer, nullable: true }
+        rangeHigh: { type: integer, nullable: true }
+        valuationProvider: { type: string, nullable: true }
+        currency: { type: string }
+        deal: { $ref: '#/components/schemas/Deal' }
+        photos: { type: array, items: { type: object, properties: { key: { type: string }, url: { type: string } } } }
+        createdAt: { type: string, format: date-time }
